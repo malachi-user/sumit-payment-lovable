@@ -1,94 +1,178 @@
-# Sumit (סומיט) API — Redirect Mode reference
+# Sumit (סומיט / OfficeGuy) REST API Reference — Billing, Recurring Vault & Accounting
 
-Base URL: `https://api.sumit.co.il`. All calls are `POST` with a JSON body that includes a `Credentials` object.
+Base URL: `https://api.sumit.co.il`
+Swagger spec: `https://app.sumit.co.il/swagger/v1/swagger.json`
 
-## Credentials object
+All calls are `POST` with `Content-Type: application/json; charset=utf-8` and a `Credentials` object.
+
+## Credentials
+
+- **Server-side calls** (charging, recurring, verification, accounting/invoicing):
+  ```json
+  { "Credentials": { "CompanyID": 123456, "APIKey": "secret-server-api-key" } }
+  ```
+- **Client-side / public calls** (browser-to-vault single-use tokenization, `gettransaction`):
+  ```json
+  { "Credentials": { "CompanyID": 123456, "APIPublicKey": "public-api-key" } }
+  ```
+- `CompanyID` must be an **integer** (`Number(SUMIT_COMPANY_ID)`), never a string or `0`.
+
+---
+
+## Part 1: Billing, Vault Tokenization & Recurring Subscriptions (הוראת קבע)
+
+### 1.1 Browser-to-Vault Single-Use Tokenization — `POST /creditguy/vault/tokenizesingleusejson/`
+
+Called directly from the browser (`SumitCardForm.tsx`) using `APIPublicKey` so raw card details never touch your server.
 
 ```json
-{ "Credentials": { "CompanyID": 12345, "APIKey": "secret-server-key" } }
+{
+  "Credentials": { "CompanyID": 123456, "APIPublicKey": "pub_..." },
+  "CardNumber": "4580000000000000",
+  "ExpirationMonth": 12,
+  "ExpirationYear": 2030,
+  "CVV": "123",
+  "CitizenID": "000000000"
+}
 ```
 
-- `CompanyID` — numeric, from `SUMIT_COMPANY_ID`.
-- `APIKey` — secret, from `SUMIT_API_KEY`. **Server-side only.** Never ship to the browser.
-- `SUMIT_PUBLIC_KEY` — used only for client-side transaction detail display; safe to expose via `sumit-config`.
+Response (`Status: 0` = success):
+```json
+{
+  "Status": 0,
+  "Data": { "SingleUseToken": "tok_..." },
+  "UserErrorMessage": null
+}
+```
 
-## 1. Begin redirect payment — `/billing/payments/beginredirect/`
+### 1.2 Open Recurring Standing Order (הוראת קבע) — `POST /billing/recurring/charge/`
 
-Creates a hosted payment page and returns a URL to send the customer to.
+Charges the first installment immediately **and** opens an automatic recurring standing order in Sumit.
+- Inside `Items[0]`:
+  - `Duration_Months: 1` = charge every 1 month.
+  - `Recurrence: 12` = number of monthly charges in total (e.g. `12` for a 12-month commitment).
+
+```json
+{
+  "Credentials": { "CompanyID": 123456, "APIKey": "sec_..." },
+  "SingleUseToken": "tok_...",
+  "Customer": {
+    "ID": 987654321,
+    "Name": "ישראל ישראלי",
+    "EmailAddress": "user@example.com",
+    "ExternalIdentifier": "<user-uuid>"
+  },
+  "Items": [{
+    "Item": { "Name": "מנוי חודשי - ₪54.00 לחודש", "Description": "מנוי בהוראת קבע • 12 חיובים חודשיים" },
+    "Quantity": 1,
+    "UnitPrice": 54.00,
+    "Duration_Months": 1,
+    "Recurrence": 12,
+    "Description": "מנוי בהוראת קבע • 12 חיובים חודשיים"
+  }],
+  "VATIncluded": true,
+  "DocumentType": null,
+  "DocumentLanguage": "he",
+  "UpdateCustomerByEmail": true,
+  "UpdateCustomerByEmail_AttachDocument": true
+}
+```
+
+Response (`Status: 0`):
+- `Data.Payment` — the immediate first-month payment (`ID`, `ValidPayment`, `Amount`, `AuthNumber`).
+- `Data.RecurringCustomerItemIDs` — array of standing-order IDs (`[11223344]`). Store `String(RecurringCustomerItemIDs[0])` in `profiles.recurring_item_id` and `payment_records.recurring_item_id`.
+- `Data.CustomerID` — numeric Sumit customer ID. Store in `profiles.sumit_customer_id` for future charges and cancellation.
+
+### 1.3 Cancel Recurring Standing Order — `POST /billing/recurring/cancel/`
+
+```json
+{
+  "Credentials": { "CompanyID": 123456, "APIKey": "sec_..." },
+  "Customer": { "ID": 987654321 },
+  "RecurringCustomerItemID": 11223344
+}
+```
+
+### 1.4 Verify Payment Server-to-Server — `POST /billing/payments/get/`
+
+> **CRITICAL:** Use `/billing/payments/get/` with `redirect: "manual"`. Do **not** use `/billing/payments/getpaymentinfo/` — it returns a `302` redirect to a help page, causing `fetch()` to fail with `"Maximum number of redirects"`.
 
 Request:
 ```json
 {
-  "Credentials": { "CompanyID": 12345, "APIKey": "..." },
-  "ResponseLanguage": "he",
-  "Customer": { "Name": "ישראל ישראלי", "EmailAddress": "user@example.com" },
-  "Items": [{
-    "Item": { "Name": "מנוי חודשי", "Description": "גישה מלאה" },
-    "Quantity": 1,
-    "UnitPrice": 49.90
-  }],
-  "VATIncluded": true,
-  "RedirectURL": "https://app.example.com/payment-success?record=<recordId>",
-  "CancelRedirectURL": "https://app.example.com/subscribe",
-  "IPNURL": "https://project--<id>.lovable.app/api/public/sumit-webhook",
-  "ExternalIdentifier": "<recordId>:<userId>:<planId>:<durationMonths>:<isRecurring>"
+  "Credentials": { "CompanyID": 123456, "APIKey": "sec_..." },
+  "PaymentID": "<paymentId>",
+  "ID": "<paymentId>"
 }
 ```
 
-Response (shape can vary; handle both nesting levels):
-```json
-{ "Status": 0, "Data": { "RedirectURL": "https://pay.sumit.co.il/..." } }
-```
-Read `resp.Data.RedirectURL ?? resp.RedirectURL`. Send the browser there.
+Response: `Data.Payment` (or `Data`) contains `ValidPayment: true`, `Amount`, `Status`, `AuthNumber`, `PaymentMethod.CreditCard_CardMask`.
 
-## 2. Get transaction — `/creditguy/gateway/gettransaction`
+### 1.5 Hosted One-Time Payment Page (Redirect Mode) — `POST /billing/payments/beginredirect/`
 
-Used by the webhook (to verify) and by `get-payment-details` (to display).
+> **One-time charges only:** `beginredirect` has **no** `Payments` or recurrence field (only `MaximumPayments` for credit-card installments). Sending `Payments: 12` is silently ignored and charges the customer once. Block `is_recurring` plans from using this endpoint.
 
-Request:
-```json
-{ "Credentials": { "CompanyID": 12345, "APIKey": "..." }, "TransactionID": "<OG-PaymentID>" }
-```
-Response of interest: `AuthNumber`, `Amount`, `CardPattern`/`LastDigits`, `Status`. Treat presence of `AuthNumber` (or a success-like `Status`) as verified.
+Always call with `redirect: "manual"` and check that `Status === 0` and `Data.RedirectURL` is returned. Save `extractProviderId(Data)` into `payment_records.provider_reference` immediately upon creation.
 
-## Redirect Mode success detection — the critical rule
+---
 
-In Redirect Mode, Sumit sends the customer back to `RedirectURL` with query params, but **`Code=000` is not guaranteed**. The reliable signals, in priority order:
+## Part 2: Accounting & Invoicing Documents (`/accounting/documents/*`)
 
-1. The browser landed on `RedirectURL` (success page) and **not** `CancelRedirectURL`. That alone is a strong positive.
-2. `Code === '000'` or `Code === '0'` when present.
-3. Presence of `OG-PaymentID` **and** `OG-DocumentNumber` in the return params.
+When generating accounting documents programmatically (invoices, receipts, quotes, payment requests, credit notes):
 
-Combined rule used throughout this skill:
-```js
-const hasSuccessCode = code === '000' || code === '0';
-const isImmediateSuccess = hasSuccessCode || (providerPaymentId && recordId);
-```
-Use `OG-PaymentID + OG-DocumentNumber` as the stronger confirmation when available. **Never** fail a payment solely because `Code` is missing.
+### 2.1 Document Types (`Details.Type`)
 
-## Return parameters on `RedirectURL`
+Pass `Details.Type` as a **plain string** (never Swagger's `"PriceQuotation (12)"` format, which causes a parse error) or numeric enum when listing:
 
-Names arrive in mixed casing — always check both:
+| Plain string (`create`) | Numeric `Type` (`list`) | Hebrew name | Structure required |
+|---|---|---|---|
+| `Invoice` | `0` | חשבונית מס | `Items: [...]` |
+| `InvoiceAndReceipt` | `1` | חשבונית מס-קבלה | `Items: [...]` + `Payments: [...]` |
+| `Receipt` | `2` | קבלה | **`Payments: [...]` and `Items: null`** |
+| `PriceQuotation` | `3` / `12` | הצעת מחיר | `Items: [...]` |
+| `DonationReceipt` | `4` | קבלה על תרומה | `Payments: [...]` |
+| `CreditInvoice` | `5` | חשבונית זיכוי | `Items: [...]` + `OriginalDocumentID` |
+| `CreditInvoiceAndReceipt` | `6` | חשבונית זיכוי-קבלה | `Items` + `Payments` + `OriginalDocumentID` |
+| `CreditReceipt` | `7` | קבלת זיכוי | `Payments: [...]` + `OriginalDocumentID` |
+| `Order` | `8` | הזמנה | `Items: [...]` |
+| `PaymentRequest` | `13` | דרישת תשלום | `Items: [...]` |
 
-| Param | Meaning |
-|---|---|
-| `record` | your `payment_records.id` (you put it in the URL) |
-| `OG-PaymentID` / `og-paymentid` | Sumit payment id → store as `provider_reference` |
-| `OG-DocumentNumber` / `og-documentnumber` | receipt/document number |
-| `Code` / `code` | result code — **may be absent in Redirect Mode** |
-| `AuthNumber` | authorization number |
+### 2.2 Critical Receipt (`Type: "Receipt"`) Rules
 
-## ExternalIdentifier
-
-Always set it to `recordId:userId:planId:durationMonths:isRecurring`. It survives back into both the redirect and the IPN, so the webhook can fully reconstruct context without a DB join. If the IPN ever arrives without it, fall back to matching `payment_records.provider_reference = OG-PaymentID`.
-
-## IPN / webhook
-
-- Sumit POSTs to `IPNURL` server-to-server after the payment. Body may be `application/json` **or** `application/x-www-form-urlencoded` — parse both.
-- Use the **stable** `project--<id>.lovable.app` URL for `IPNURL` so it survives project renames (the `id-preview--*` URL is not stable for external callers).
-- The webhook should verify via `gettransaction` before activating, then write `status='completed'`. Respond `200` quickly and make it idempotent.
-
-## VAT & currency
-
-- `VATIncluded: true` — prices already include VAT.
-- Amounts are in ILS (₪). Store as `decimal(10,2)`.
+1. **Receipts use `Payments`, NOT `Items`:**
+   In Sumit, a `Receipt` (`Type: "Receipt"`) is built with `Items: null` and a `Payments` array specifying the actual payment method (`Cash`, `BankTransfer`, `Cheque`, `CreditCard`, `Digital`, `Other`). Never guess the payment method — confirm how the payment was received first.
+   ```json
+   {
+     "Credentials": { "CompanyID": 123456, "APIKey": "sec_..." },
+     "Details": {
+       "IsDraft": false,
+       "Type": "Receipt",
+       "Date": "2026-08-14",
+       "Customer": { "ID": 1687707014 },
+       "Description": "תיאור הקבלה",
+       "ExternalReference": "unique-idempotency-key"
+     },
+     "Items": null,
+     "Payments": [
+       {
+         "Amount": 500,
+         "Type": "BankTransfer",
+         "Details_BankTransfer": {}
+       }
+     ],
+     "OriginalDocumentID": 2232478627
+   }
+   ```
+2. **Auto-closing a `PaymentRequest` via `OriginalDocumentID`:**
+   - Before issuing a receipt for an existing `PaymentRequest` (דרישת תשלום), call `/accounting/documents/getdetails/` on the payment request and check `IsClosed`.
+   - Passing `"OriginalDocumentID": <payment_request_doc_id>` in `/accounting/documents/create/` links the receipt **and automatically closes the original payment request** (`IsClosed` flips to `true` without a separate API call).
+3. **Preventing & reversing duplicate finalized receipts:**
+   - Always pass a stable `ExternalReference` and check existing documents before calling `create`; never retry document creation blindly.
+   - Finalized receipts (`IsDraft: false`) cannot be deleted. To reverse a duplicate receipt, create a linked `CreditReceipt` (`Type: "CreditReceipt"`) with `OriginalDocumentID` pointing to the duplicate receipt's `DocumentID`, the same `Customer`, the same `Payments` method/amount, and an explicit `Description`.
+   - Draft documents (`IsDraft: true`) cannot be cancelled via `/accounting/documents/cancel/` — they can only be deleted in the Sumit UI.
+4. **Downloading the real PDF — `POST /accounting/documents/getpdf/`:**
+   - `DocumentDownloadURL` returned by `create`/`list` is an HTML viewer page, **not** a raw PDF file.
+   - To get raw PDF bytes (`Content-Type: application/pdf`), POST `{ "Credentials": ..., "DocumentID": 123456789 }` to `/accounting/documents/getpdf/`.
+5. **Listing documents & exchange rates:**
+   - List documents with pagination: `POST /accounting/documents/list/` with `{ Credentials, DateFrom: "YYYY-MM-DDT00:00:00", DateTo: "YYYY-MM-DDT23:59:59", IncludeDrafts: false, Paging: { StartIndex: 0, PageSize: 1000 } }`. Each item includes `DocumentValue` (in document currency) and `CompanyValue` (Sumit's ILS conversion).
+   - Exchange rates to ILS: `POST /accounting/general/getexchangerate/` with `{ Credentials, Currency: 1, Date: "YYYY-MM-DDT00:00:00" }` (`0 = ILS`, `1 = USD`, `2 = EUR`).
